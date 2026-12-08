@@ -12,6 +12,21 @@ Everything FOG needs runs inside the container under [supervisord](http://superv
 
 ---
 
+## Boot files (DHCP option 67)
+
+| Client | Boot file |
+|--------|-----------|
+| UEFI (with or without Secure Boot) | `snponly.efi` (or `ipxe.efi`) |
+| BIOS / legacy | `undionly.kpxe` |
+
+These are FOG's own iPXE builds: your CA is embedded in them, so they can boot over HTTPS.
+
+**Do not use the `secureboot/*-shim*.efi` files** (for example `secureboot/snponly-shimx64.efi`). They load upstream's signed iPXE, which cannot trust FOG's private CA over HTTPS. Boot then fails at `boot.php` with `Operation not supported (https://ipxe.org/3c16e283)`.
+
+For clients with Secure Boot enabled, use `snponly.efi` as well. It is signed with FOG's own Secure Boot key (from the `pki` volume, signed again whenever the installer runs). Enroll that key once on each client, see [FOG Secure Boot netboot](https://docs.fogproject.org/en/latest/secure-boot-netboot). Clients without Secure Boot ignore the signature.
+
+---
+
 ## Quick start
 
 ```sh
@@ -206,6 +221,7 @@ start  : (empty volumes)  restore default database / images
 ## Troubleshooting
 
 - **Clients fail to boot over HTTPS / certificate errors**: check that `HOST_NAME` resolves to `HOST_ADDRESS` from the clients. If either value changed after the first start, empty the `pki` volume.
+- **iPXE fails at `boot.php` with `Operation not supported (https://ipxe.org/3c16e283)`**: the client booted a `secureboot/*-shim*.efi` file. Set DHCP option 67 to `snponly.efi`, see [Boot files](#boot-files-dhcp-option-67).
 - **Service status**: `docker exec fog supervisorctl status`
 - **Logs**: `docker exec fog ls /opt/fog/log`, then `docker exec fog tail -f /opt/fog/log/<file>`
 - **Multicast does not start**: use host or macvlan networking, and check `INTERFACE_NAME`.
