@@ -23,7 +23,7 @@ docker compose logs -f   # wait for "[docker-fog] all done, fog is ready"
 
 Then open `https://<HOST_ADDRESS>/fog/` and log in as `fog` / `WEB_PASSWORD`.
 
-The first start takes a few minutes because the installer runs and iPXE is rebuilt. Later starts are fast.
+The first start of a new container takes a few minutes, because the installer runs and iPXE is rebuilt. Restarting the same container is fast.
 
 Example `.env`:
 
@@ -65,9 +65,23 @@ All of these values are reapplied to the FOG configuration and database on every
 | `/opt/fog/snapins`  | Snapins and the client CA |
 | `/etc/fog/pki`      | Generated CA, web, client and secure-boot certificates. **Back it up.** |
 
-If `/var/lib/mysql` or `/images` is empty at start, it is filled with the default content captured at build time. If `/etc/fog/pki` is empty, the installer runs again.
+If `/var/lib/mysql` or `/images` is empty at start, it is filled with the default content captured at build time. If `/etc/fog/pki` is empty, the installer runs again and creates a new CA.
 
 Logs of all services are written to `/opt/fog/log` inside the container.
+
+### Upgrading
+
+Pull the new image and recreate the container (`docker compose pull && docker compose up -d`). The volumes are kept.
+
+When a container starts for the first time on existing volumes (after an upgrade or any recreate), or when the FOG version differs from the one recorded in the `pki` volume, the installer runs again **keeping the existing CA**:
+
+- clients keep trusting the same CA, and the client certificates published by the web server (`ca.cert.pem`, `ca.cert.der`, `srvpublic.crt`, `agent-ca-bundle.pem`) are refreshed from the `pki` volume;
+- the database schema is updated automatically;
+- iPXE is rebuilt with your CA into the `tftpboot` volume, and the Secure Boot files (signed kernels, rEFInd, iPXE) are signed again with the key from the `pki` volume. Signed files also boot on clients without Secure Boot.
+
+This takes a few minutes. Restarting the same container skips it.
+
+`docker stop` shuts the services down cleanly (MariaDB last). The compose files allow 60 seconds for this (`stop_grace_period`); with `docker run`, use `--stop-timeout 60`.
 
 ---
 
@@ -152,7 +166,7 @@ docker compose -f compose.debug-host.yaml up -d --build
 docker compose -f compose.debug-bridge.yaml up -d --build
 
 # plain build, optionally choosing the FOG release
-docker build --build-arg FOG_VERSION=1.6.0.158 -t cpasjuste/fog:dev .
+docker build --build-arg FOG_VERSION=1.6.1 -t cpasjuste/fog:dev .
 ```
 
 To use custom settings for testing, copy [`.env.example`](.env.example) to `.env` and uncomment what you need. Docker compose loads `.env` automatically, and git ignores it. The debug compose files also read these build settings from it:
@@ -160,7 +174,7 @@ To use custom settings for testing, copy [`.env.example`](.env.example) to `.env
 | Variable        | Default             | Description |
 |-----------------|---------------------|-------------|
 | `IMAGE_NAME`    | `cpasjuste/fog:dev` | Tag of the built image |
-| `FOG_VERSION`   | `1.6.0.158`         | [FOG release tag](https://github.com/FOGProject/fogproject/tags) to build |
+| `FOG_VERSION`   | `1.6.1`             | [FOG release tag](https://github.com/FOGProject/fogproject/tags) to build |
 | `UNFS3_VERSION` | `0.11.0`            | [unfs3 release](https://github.com/unfs3/unfs3/releases) to build |
 
 The runtime variables (`HOST_ADDRESS`, passwords and so on) and `USE_UNFS3` can be set in the same file.
@@ -170,16 +184,19 @@ The runtime variables (`HOST_ADDRESS`, passwords and so on) and `USE_UNFS3` can 
 ```
 build  : apt install deps → build unfs3 → download FOG → installfog.sh (placeholder settings)
          → delete PKI → snapshot /var/lib/mysql and /images
-start  : (empty pki)      installfog.sh with real HOST_NAME/HOST_ADDRESS, rebuild iPXE
-         (empty volumes)  restore default database / images
-         inject settings into .fogsettings, config.class.php and the database
+start  : (empty volumes)  restore default database / images
+         inject settings into .fogsettings
+         (empty pki)      installfog.sh with real HOST_NAME/HOST_ADDRESS, new CA, rebuild iPXE
+         (new container   installfog.sh keeping the CA: schema update, rebuild iPXE,
+          or new FOG)     secure boot signing
+         inject settings into config.class.php and the database
          supervisord → NFS server → FOG daemons
 ```
 
 | File | Role |
 |------|------|
 | [`Dockerfile`](Dockerfile) | Image build |
-| [`resources/entry.sh`](resources/entry.sh) | Entrypoint: first-start install, runtime configuration, service start |
+| [`resources/entry.sh`](resources/entry.sh) | Entrypoint: installer runs, runtime configuration, service start and stop |
 | [`resources/supervisord.conf`](resources/supervisord.conf) | Definitions of all services |
 | [`resources/fogsettings`](resources/fogsettings) | Pre-seeded FOG installer answers, with placeholders replaced at runtime |
 | [`resources/systemctl`](resources/systemctl) | No-op `systemctl` stub so the FOG installer runs without systemd |

@@ -2,7 +2,7 @@
 ## Created by the FOG Installer
 ## Find more information about this file in the FOG Project wiki:
 ##     https://wiki.fogproject.org/wiki/index.php?title=.fogsettings
-## Version: 1.6.0
+## Version: 1.6.1
 ## Install time: Fri Nov 13 21:36:34 2026
 
 ## FOG -- install shape, OS records, update channel, install location
@@ -24,7 +24,7 @@ FOG_program_dir='/opt/fog'
 NET_interface='eth0'
 NET_fog_server_ip='0.0.0.0'
 NET_subnet_mask='255.255.0.0'
-NET_hostname='localhost'
+NET_hostname='docker-fog-hostname'
 
 ## DHCP -- FOG acting AS a DHCP server
 DHCP_enabled='no'

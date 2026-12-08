@@ -7,11 +7,12 @@ services:
     image: ${IMAGE_NAME:-cpasjuste/fog:dev}
     container_name: fog
     restart: unless-stopped
+    stop_grace_period: 60s                           # let mariadb shut down cleanly
     build:
       context: .
       dockerfile: ./Dockerfile
       args:                                          # optional, see .env.example
-        FOG_VERSION: ${FOG_VERSION:-1.6.0.158}       # FOG release tag to build
+        FOG_VERSION: ${FOG_VERSION:-1.6.1}           # FOG release tag to build
         UNFS3_VERSION: ${UNFS3_VERSION:-0.11.0}      # unfs3 release to build
     #privileged: true                                # nfs-kernel-server mode only (USE_UNFS3: false)
     environment:

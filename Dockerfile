@@ -7,18 +7,22 @@
 #   3. Run the FOG installer once at build time with placeholder settings.
 #   4. Strip the generated PKI and snapshot the default database and /images.
 #
-# On first start, entry.sh re-runs the installer with the real host settings
-# (to generate the CA / certificates and rebuild iPXE), restores the default
-# database and /images into empty volumes, then starts everything through
-# supervisord.
+# At start, entry.sh restores the default database and /images into empty
+# volumes, re-runs the installer with the real host settings when needed
+# (empty PKI: new CA; new container or FOG version: keeping the CA), then
+# starts everything through supervisord.
 # =============================================================================
 FROM debian:trixie-slim
-LABEL Name=fog Version=1.0.0
 
 ARG DEBIAN_FRONTEND=noninteractive
 ARG UNFS3_VERSION=0.11.0
 # FOG release tag, override with `--build-arg FOG_VERSION=...`
-ARG FOG_VERSION=1.6.0.158
+ARG FOG_VERSION=1.6.1
+
+LABEL org.opencontainers.image.title="docker-fog" \
+      org.opencontainers.image.description="FOG Project imaging server in a single container" \
+      org.opencontainers.image.version="${FOG_VERSION}" \
+      org.opencontainers.image.source="https://github.com/Cpasjuste/docker-fog"
 
 # FOG_VERSION is kept at runtime (entry.sh needs the sources path).
 # HOST_ADDRESS / INTERFACE_NAME are defaults, overridden at run / compose time.
@@ -61,12 +65,23 @@ RUN cd /tmp \
 
 # -----------------------------------------------------------------------------
 # FOG sources (kept in /root, the installer is re-run on first container start)
-# The internet connectivity check is removed so the installer works offline.
+# Installer patches:
+#   - the internet connectivity check is removed so the installer works offline
+#   - the server address check (FOG >= 1.6.1) is disabled: when the configured
+#     ip is not on a local interface (build placeholder 0.0.0.0, HOST_ADDRESS in
+#     bridge mode), it silently switches to the container ip and rewrites the
+#     certificate SANs. The address is managed by entry.sh instead.
 # -----------------------------------------------------------------------------
 RUN wget -q https://github.com/FOGProject/fogproject/archive/refs/tags/${FOG_VERSION}.tar.gz \
     && tar -zxf ${FOG_VERSION}.tar.gz -C /root \
     && rm ${FOG_VERSION}.tar.gz \
-    && sed -i 's/checkInternetConnection//g' /root/fogproject-${FOG_VERSION}/bin/installfog.sh
+    && sed -i \
+        -e 's/checkInternetConnection//g' \
+        -e 's/^checkServerAddress$/: # checkServerAddress disabled by docker-fog/' \
+        /root/fogproject-${FOG_VERSION}/bin/installfog.sh \
+    && if grep -q '^checkServerAddress' /root/fogproject-${FOG_VERSION}/bin/installfog.sh; then \
+        echo "ERROR: checkServerAddress could not be disabled"; exit 1; \
+    fi
 
 # -----------------------------------------------------------------------------
 # Container plumbing
@@ -79,7 +94,7 @@ COPY --chmod=755 resources/systemctl /usr/bin/systemctl
 # The FOG installer refers to the MariaDB init script as "mysql"
 RUN ln -sf /etc/init.d/mariadb /etc/init.d/mysql
 
-# Pre-seeded installer answers. Placeholders (0.0.0.0, eth0, localhost,
+# Pre-seeded installer answers. Placeholders (0.0.0.0, eth0, docker-fog-hostname,
 # #docker-fog-*#) are replaced by entry.sh at runtime.
 COPY resources/fogsettings /opt/fog/.fogsettings
 RUN sed -i "s/#docker-fog-version#/${FOG_VERSION}/g" /opt/fog/.fogsettings
@@ -90,13 +105,19 @@ RUN sed -i "s/#docker-fog-version#/${FOG_VERSION}/g" /opt/fog/.fogsettings
 # deleted right after: it is regenerated on first start with the real
 # hostname / address (and iPXE rebuilt with that CA).
 # -----------------------------------------------------------------------------
-RUN cd /root/fogproject-${FOG_VERSION} \
+# The installer checks the web server through the hostname, so it must
+# resolve: use the build container hostname (/etc/hosts is read-only during a
+# build), then turn it into the docker-fog-hostname placeholder.
+RUN BUILD_HOSTNAME="$(cat /proc/sys/kernel/hostname)" \
+    && cd /root/fogproject-${FOG_VERSION} \
     && bin/installfog.sh \
         --autoaccept \
-        --hostname localhost \
+        --hostname "${BUILD_HOSTNAME}" \
         --netboot-proto https \
         --install-mode embed-ca \
         --no-rebuild-ipxe-with-my-ca \
+    && sed -i "s/${BUILD_HOSTNAME}/docker-fog-hostname/g" \
+        /opt/fog/.fogsettings /etc/apache2/sites-available/001-fog.conf \
     && rm -rf /etc/fog/pki
 
 # Snapshot the pristine database and /images, restored by entry.sh when the
