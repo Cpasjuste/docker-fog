@@ -101,9 +101,9 @@ RUN sed -i "s/#docker-fog-version#/${FOG_VERSION}/g" /opt/fog/.fogsettings
 
 # -----------------------------------------------------------------------------
 # Build-time FOG install
-# Installs the web UI, services, database schema, TFTP files... The PKI is
-# deleted right after: it is regenerated on first start with the real
-# hostname / address (and iPXE rebuilt with that CA).
+# Installs the web UI, services, database schema, TFTP files... Secrets created
+# by the installer are deleted right after, so that every deployment gets its
+# own (generated on first start): the PKI, FOG's SSH key and the sshd host keys.
 # -----------------------------------------------------------------------------
 # The installer checks the web server through the hostname, so it must
 # resolve: use the build container hostname (/etc/hosts is read-only during a
@@ -118,7 +118,9 @@ RUN BUILD_HOSTNAME="$(cat /proc/sys/kernel/hostname)" \
         --no-rebuild-ipxe-with-my-ca \
     && sed -i "s/${BUILD_HOSTNAME}/docker-fog-hostname/g" \
         /opt/fog/.fogsettings /etc/apache2/sites-available/001-fog.conf \
-    && rm -rf /etc/fog/pki
+    && rm -rf /etc/fog/pki \
+    && rm -f /etc/fog/ssh/fog_ssh_key /etc/fog/ssh/fog_ssh_key.pub \
+        /etc/ssh/ssh_host_* /home/fogproject/.ssh/authorized_keys
 
 # Snapshot the pristine database and /images, restored by entry.sh when the
 # corresponding volumes are mounted empty
@@ -132,12 +134,15 @@ RUN tar -czf /root/fog_default.sql.tar.gz /var/lib/mysql \
 # supervisord runs every service in the foreground (see supervisord.conf)
 COPY resources/supervisord.conf /etc/supervisor/conf.d/supervisord.conf
 COPY --chmod=755 resources/entry.sh /usr/bin/entry.sh
+# internal sshd on 127.0.0.1:2222 (see sshd.conf)
+COPY resources/sshd.conf /etc/ssh/sshd_config.d/docker-fog.conf
 
 # Documentation only, see README.md for details (host networking ignores this)
 #   443 https | 21 ftp | 69/udp tftp | 111 rpcbind | 2049 nfs | 20048 mountd (unfs3)
 EXPOSE 443 21 69/udp 111 2049 20048
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=30s \
+# The first start of a new container runs the installer (a few minutes)
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10m \
     CMD wget --spider --quiet --no-check-certificate https://127.0.0.1/ || exit 1
 
 ENTRYPOINT ["/usr/bin/entry.sh"]

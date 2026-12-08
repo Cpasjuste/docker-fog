@@ -21,7 +21,7 @@ set -e
 
 FOG_SETTINGS="/opt/fog/.fogsettings"
 FOG_CONFIG="/var/www/fog/commons/config.class.php"
-FOG_TASKQUEUE="/var/www/fog/src/TaskHandling/TaskQueue.php"
+FOG_SSH_PHP="/var/www/fog/src/Net/FOGSSH.php"
 FOG_WEB_OTHER="/var/www/html/fog/management/other"
 FOG_VHOST="/etc/apache2/sites-available/001-fog.conf"
 SUPERVISOR_CONF="/etc/supervisor/conf.d/supervisord.conf"
@@ -29,6 +29,11 @@ SUPERVISOR_CONF="/etc/supervisor/conf.d/supervisord.conf"
 CONTAINER_MARKER="/opt/fog/.docker-fog-configured"
 # In the pki volume: FOG version of the last install made with this PKI
 VERSION_MARKER="/etc/fog/pki/.docker-fog-version"
+# FOG's SSH key (used to reach storage nodes), kept in the pki volume
+FOG_SSH_KEY_DIR="/etc/fog/ssh"
+PKI_SSH_KEY_DIR="/etc/fog/pki/ssh"
+# Port of the internal sshd (see resources/sshd.conf)
+LOCAL_SSH_PORT=2222
 
 INTERFACE_NAME="${INTERFACE_NAME:-eth0}"
 
@@ -109,6 +114,17 @@ else
     INSTALL_ARGS=skip
 fi
 
+# FOG's SSH key is not part of the image: restore this deployment's key from
+# the pki volume (the installer generates one if there is none)
+if [ -f "$PKI_SSH_KEY_DIR/fog_ssh_key" ] && [ ! -f "$FOG_SSH_KEY_DIR/fog_ssh_key" ]; then
+    log "restoring fog ssh key"
+    mkdir -p "$FOG_SSH_KEY_DIR"
+    cp -p "$PKI_SSH_KEY_DIR/fog_ssh_key" "$PKI_SSH_KEY_DIR/fog_ssh_key.pub" "$FOG_SSH_KEY_DIR/"
+    chown root:www-data "$FOG_SSH_KEY_DIR" "$FOG_SSH_KEY_DIR"/fog_ssh_key*
+    chmod 0750 "$FOG_SSH_KEY_DIR"
+    chmod 0640 "$FOG_SSH_KEY_DIR/fog_ssh_key"
+fi
+
 if [ "$INSTALL_ARGS" != skip ]; then
     # Make sure the installer can log in with the current database password
     /etc/init.d/mariadb start
@@ -133,6 +149,13 @@ if [ "$INSTALL_ARGS" != skip ]; then
     done
     echo "$FOG_VERSION" > "$VERSION_MARKER"
     touch "$CONTAINER_MARKER"
+fi
+
+if [ -f "$FOG_SSH_KEY_DIR/fog_ssh_key" ] && [ ! -f "$PKI_SSH_KEY_DIR/fog_ssh_key" ]; then
+    log "saving fog ssh key to the pki volume"
+    mkdir -p "$PKI_SSH_KEY_DIR"
+    chmod 0700 "$PKI_SSH_KEY_DIR"
+    cp -p "$FOG_SSH_KEY_DIR/fog_ssh_key" "$FOG_SSH_KEY_DIR/fog_ssh_key.pub" "$PKI_SSH_KEY_DIR/"
 fi
 
 # -----------------------------------------------------------------------------
@@ -162,13 +185,20 @@ sed -i "s/0.0.0.0/${HOST_NAME}/g" /tftpboot/default.ipxe
 log "setting fogproject system user password"
 printf '%s:%s\n' 'fogproject' "${STORAGE_PASSWORD}" | chpasswd
 
-# sshd is only used by FOG itself to reach the local storage node: listen on
-# localhost, and make FOG connect to 127.0.0.1 for the default node (id 1).
-log "restricting ssh server to localhost"
-sed -i "s/#ListenAddress 0.0.0.0/ListenAddress 127.0.0.1/g" /etc/ssh/sshd_config
-if ! grep -qF "self::\$FOGSSH->host = '127.0.0.1'" "$FOG_TASKQUEUE"; then
-    sed -i "s|self::\$FOGSSH->host = \$this->StorageNode->get('ip');|if (intval(\$this->StorageNode->get('id')) === 1) { self::\$FOGSSH->host = '127.0.0.1'; } else { self::\$FOGSSH->host = \$this->StorageNode->get('ip'); }|g" "$FOG_TASKQUEUE"
-fi
+# FOG reaches its storage nodes over SSH (image moves, file deletion, logs...).
+# For this server, it must use the container sshd, which listens on
+# 127.0.0.1:LOCAL_SSH_PORT only (port 22 is often taken by the host sshd in
+# host networking mode): patch FOGSSH::connect() accordingly. Other storage
+# nodes are not affected. Re-applied on every start (the installer restores
+# the original file, HOST_NAME / HOST_ADDRESS may change).
+log "routing local fog ssh connections to 127.0.0.1:${LOCAL_SSH_PORT}"
+export DOCKER_FOG_SSH_HOSTS="'127.0.0.1', 'localhost', '${HOST_NAME,,}', '${HOST_ADDRESS}'"
+export DOCKER_FOG_SSH_PORT="$LOCAL_SSH_PORT"
+perl -pi -e 's{^(\s*)(?:if \(in_array\(strtolower.*?/\* docker-fog \*/ )?(\$this->_link = ssh2_connect\(\$host, \$port\);)}{$1if (in_array(strtolower((string)\$host), [$ENV{DOCKER_FOG_SSH_HOSTS}], true)) { \$host = "127.0.0.1"; \$port = $ENV{DOCKER_FOG_SSH_PORT}; } /* docker-fog */ $2}' "$FOG_SSH_PHP"
+grep -q '/\* docker-fog \*/' "$FOG_SSH_PHP" || log "WARNING: could not patch $FOG_SSH_PHP, ssh to the local node will fail"
+
+# sshd host keys are not part of the image: generate the missing ones
+ssh-keygen -A >/dev/null
 
 log "updating fog web config"
 # perl is used for passwords so that any character is taken literally
@@ -226,14 +256,12 @@ fi
 log "waiting for mariadb"
 until mysqladmin ping --silent >/dev/null 2>&1; do sleep 0.5; done
 
-SQL_WEB_PWD=$(sql_escape "${WEB_PASSWORD}")
 SQL_DB_PWD=$(sql_escape "${MYSQL_PASSWORD}")
 SQL_STORAGE_PWD=$(sql_escape "${STORAGE_PASSWORD}")
 
 log "updating fog database"
 mysql -hlocalhost -uroot -e "ALTER USER 'fogmaster'@'localhost' IDENTIFIED BY '${SQL_DB_PWD}';"
 mysql -hlocalhost -uroot -D fog -e "
-UPDATE users SET uPass = MD5('${SQL_WEB_PWD}') WHERE uName = 'fog';
 UPDATE globalSettings SET settingValue = '${HOST_ADDRESS}'       WHERE settingKey = 'FOG_TFTP_HOST';
 UPDATE globalSettings SET settingValue = '${HOST_NAME}'          WHERE settingKey = 'FOG_WEB_HOST';
 UPDATE globalSettings SET settingValue = '${SQL_STORAGE_PWD}'    WHERE settingKey = 'FOG_TFTP_FTP_PASSWORD';
@@ -245,7 +273,17 @@ UPDATE globalSettings SET settingValue = '55000'                 WHERE settingKe
 UPDATE nfsGroupMembers SET ngmHostname  = '${HOST_NAME}'         WHERE ngmID = 1;
 UPDATE nfsGroupMembers SET ngmPass      = '${SQL_STORAGE_PWD}'   WHERE ngmID = 1;
 UPDATE nfsGroupMembers SET ngmInterface = '${INTERFACE_NAME}'    WHERE ngmID = 1;
+UPDATE nfsGroups SET ngTrustedCIDRs = ''                         WHERE ngTrustedCIDRs = '0.0.0.0/16';
 "
+
+# Web UI password: stored with password_hash() (as FOG does), and only
+# rewritten when it does not match WEB_PASSWORD anymore
+CURRENT_HASH=$(mysql -hlocalhost -uroot -D fog -N -e "SELECT uPass FROM users WHERE uName = 'fog';")
+if ! CURRENT_HASH="$CURRENT_HASH" php -r 'exit(password_verify((string)getenv("WEB_PASSWORD"), (string)getenv("CURRENT_HASH")) ? 0 : 1);'; then
+    log "updating web ui password"
+    NEW_HASH=$(php -r 'echo password_hash((string)getenv("WEB_PASSWORD"), PASSWORD_DEFAULT);')
+    mysql -hlocalhost -uroot -D fog -e "UPDATE users SET uPass = '$(sql_escape "$NEW_HASH")' WHERE uName = 'fog';"
+fi
 
 # FOG daemons need the database, so they are started last (autostart=false)
 log "starting fog services"

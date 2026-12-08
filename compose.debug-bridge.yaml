@@ -7,9 +7,6 @@ services:
     container_name: fog
     restart: unless-stopped
     stop_grace_period: 60s                           # let mariadb shut down cleanly
-    # if using a reverse proxy like traefik, you will need to disable healthcheck
-    #healthcheck:
-    #  disable: true
     build:
       context: .
       dockerfile: ./Dockerfile
